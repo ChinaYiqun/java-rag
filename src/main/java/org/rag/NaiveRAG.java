@@ -17,7 +17,9 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.IdentityHashMap;
 import java.util.List;
+import java.util.Map;
 
 /**
  * Minimal retrieval-augmented generation pipeline.
@@ -123,6 +125,11 @@ public class NaiveRAG {
 
     public void setQuery(String query) {
         this.query = query;
+        if (chunks != null) {
+            for (Document chunk : chunks) {
+                chunk.setScore(null);
+            }
+        }
         this.queryEmbedding = null;
         this.embedded = false;
         this.sorted = false;
@@ -184,7 +191,14 @@ public class NaiveRAG {
             if (isBlank(chunkText)) {
                 continue;
             }
-            Document chunkDocument = new Document();
+            Document chunkDocument = new Document(document.getStoragePath());
+            chunkDocument.setFileId(document.getFileId());
+            chunkDocument.setFileName(document.getFileName());
+            chunkDocument.setDocType(document.getDocType());
+            chunkDocument.setVersion(document.getVersion());
+            chunkDocument.setAuthor(document.getAuthor());
+            chunkDocument.setCreatedTime(document.getCreatedTime());
+            chunkDocument.setModifiedTime(document.getModifiedTime());
             chunkDocument.setChunkId(chunkId++);
             chunkDocument.setChunkSize(chunkText.length());
             chunkDocument.setChunkText(chunkText);
@@ -235,7 +249,11 @@ public class NaiveRAG {
                                 + ", chunk " + i + "=" + chunkEmbeddings[i].length
                 );
             }
-            chunks.get(i).setTextEmb(chunkEmbeddings[i]);
+        }
+        for (int i = 0; i < chunks.size(); i++) {
+            Document chunk = chunks.get(i);
+            chunk.setTextEmb(chunkEmbeddings[i]);
+            chunk.setScore(null);
         }
 
         this.queryEmbedding = newQueryEmbedding;
@@ -247,6 +265,7 @@ public class NaiveRAG {
 
     /**
      * Rank chunks from nearest to farthest using the cached query embedding.
+     * Each score is 1 / (1 + squared Euclidean distance), not a probability.
      */
     public NaiveRAG sorting() {
         if (!embedded || queryEmbedding == null) {
@@ -254,8 +273,11 @@ public class NaiveRAG {
         }
         requireChunks();
 
+        // Rank using full-precision distances, even if the exposed Float scores tie.
+        Map<Document, Double> distances = new IdentityHashMap<>();
         for (int i = 0; i < chunks.size(); i++) {
-            double[] chunkEmbedding = chunks.get(i).getTextEmb();
+            Document chunk = chunks.get(i);
+            double[] chunkEmbedding = chunk.getTextEmb();
             validateVector(chunkEmbedding, "chunk " + i);
             if (chunkEmbedding.length != queryEmbedding.length) {
                 throw new IllegalStateException(
@@ -263,11 +285,13 @@ public class NaiveRAG {
                                 + ", chunk " + i + "=" + chunkEmbedding.length
                 );
             }
+            distances.put(chunk, DistanceUtils.squaredErrorDistance(queryEmbedding, chunkEmbedding));
         }
 
-        chunks.sort(Comparator.comparingDouble(
-                chunk -> DistanceUtils.squaredErrorDistance(queryEmbedding, chunk.getTextEmb())
-        ));
+        chunks.sort(Comparator.comparingDouble(distances::get));
+        for (Document chunk : chunks) {
+            chunk.setScore((float) (1.0 / (1.0 + distances.get(chunk))));
+        }
         sorted = true;
         response = null;
         return this;
@@ -325,8 +349,13 @@ public class NaiveRAG {
         StringBuilder prompt = new StringBuilder();
         prompt.append("Question:\n").append(query).append("\n\nContext:\n");
         for (int i = 0; i < retrievedChunks.size(); i++) {
-            prompt.append('[').append(i + 1).append("]\n")
-                    .append(retrievedChunks.get(i).getChunkText())
+            Document chunk = retrievedChunks.get(i);
+            prompt.append('[').append(i + 1).append(']');
+            String fileName = chunk.getFileName();
+            if (!isBlank(fileName)) {
+                prompt.append(" Source: ").append(fileName.replaceAll("\\R", " ").trim());
+            }
+            prompt.append('\n').append(chunk.getChunkText())
                     .append("\n\n");
         }
         prompt.append("Answer:");
